@@ -1,0 +1,17 @@
+# Optional ECS CodeDeploy (blue/green) appspec.
+# Primary deploy path in this project uses CodePipeline's ECS provider
+# with imagedefinitions-*.json from buildspec.yml (rolling update).
+#
+# If you switch the Deploy stage to CodeDeployToECS, wire this file and
+# a task definition template in CodeBuild output artifacts.
+
+version: 0.0
+Resources:
+  - TargetService:
+      Type: AWS::ECS::Service
+      Properties:
+        TaskDefinition: <TASK_DEFINITION>
+        LoadBalancerInfo:
+          ContainerName: web
+          ContainerPort: 8000
+        PlatformVersion: "1.4.0"

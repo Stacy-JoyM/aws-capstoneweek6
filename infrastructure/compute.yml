@@ -1,0 +1,436 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: ECS Fargate (web + worker), ALB Multi-AZ, auto scaling, optional Route 53 failover
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: resilient-shop
+  WebImageUri:
+    Type: String
+    Description: ECR image URI for the web service (account.dkr.ecr.region.amazonaws.com/repo:tag)
+  WorkerImageUri:
+    Type: String
+    Description: ECR image URI for the worker service
+  DbUsername:
+    Type: String
+    Default: shopadmin
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+  DesiredWebCount:
+    Type: Number
+    Default: 2
+  DesiredWorkerCount:
+    Type: Number
+    Default: 1
+  HostedZoneId:
+    Type: String
+    Default: ""
+    Description: Optional Route 53 hosted zone ID for DNS failover
+  DomainName:
+    Type: String
+    Default: ""
+    Description: Optional FQDN e.g. shop.example.com
+
+Mappings:
+  # Common S3 website endpoint Route 53 hosted zone IDs
+  S3WebsiteHostedZoneIds:
+    us-east-1:
+      ZoneId: Z3AQBSTGFYJSTF
+    us-east-2:
+      ZoneId: Z2O1EMRO9K5GLX
+    us-west-1:
+      ZoneId: Z2F56UZL2M1ACD
+    us-west-2:
+      ZoneId: Z3BJ6K6RIION7M
+    eu-west-1:
+      ZoneId: Z1Z215GOESQSUS
+    af-south-1:
+      ZoneId: Z2NPM5CZ9ANG6
+
+Conditions:
+  HasDns: !And
+    - !Not [!Equals [!Ref HostedZoneId, ""]]
+    - !Not [!Equals [!Ref DomainName, ""]]
+
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${ProjectName}-cluster
+      CapacityProviders:
+        - FARGATE
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  LogGroupWeb:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${ProjectName}/web
+      RetentionInDays: 14
+
+  LogGroupWorker:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${ProjectName}/worker
+      RetentionInDays: 14
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-ecs-execution
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  WebTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-web-task
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WebSqsSend
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:GetQueueUrl
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-OrderQueueArn
+
+  WorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-worker-task
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WorkerSqsConsume
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-OrderQueueArn
+
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${ProjectName}-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - Fn::ImportValue: !Sub ${ProjectName}-PublicSubnet1Id
+        - Fn::ImportValue: !Sub ${ProjectName}-PublicSubnet2Id
+      SecurityGroups:
+        - Fn::ImportValue: !Sub ${ProjectName}-AlbSecurityGroupId
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${ProjectName}-web-tg
+      Port: 8000
+      Protocol: HTTP
+      TargetType: ip
+      VpcId:
+        Fn::ImportValue: !Sub ${ProjectName}-VpcId
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  WebTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-web
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt WebTaskRole.Arn
+      ContainerDefinitions:
+        - Name: web
+          Image: !Ref WebImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8000
+              Protocol: tcp
+          Environment:
+            - Name: ENVIRONMENT
+              Value: production
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: USE_SQS
+              Value: "true"
+            - Name: SQS_QUEUE_URL
+              Value:
+                Fn::ImportValue: !Sub ${ProjectName}-OrderQueueUrl
+            - Name: REDIS_URL
+              Value: !Sub
+                - redis://${RedisHost}:6379/0
+                - RedisHost:
+                    Fn::ImportValue: !Sub ${ProjectName}-RedisEndpoint
+            - Name: DATABASE_URL
+              Value: !Sub
+                - postgresql+psycopg2://${DbUsername}:${DbPassword}@${DbHost}:5432/${DbName}
+                - DbHost:
+                    Fn::ImportValue: !Sub ${ProjectName}-DbEndpoint
+                  DbName:
+                    Fn::ImportValue: !Sub ${ProjectName}-DbName
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupWeb
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: web
+
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-worker
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt WorkerTaskRole.Arn
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Ref WorkerImageUri
+          Essential: true
+          Environment:
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: SQS_QUEUE_URL
+              Value:
+                Fn::ImportValue: !Sub ${ProjectName}-OrderQueueUrl
+            - Name: DATABASE_URL
+              Value: !Sub
+                - postgresql+psycopg2://${DbUsername}:${DbPassword}@${DbHost}:5432/${DbName}
+                - DbHost:
+                    Fn::ImportValue: !Sub ${ProjectName}-DbEndpoint
+                  DbName:
+                    Fn::ImportValue: !Sub ${ProjectName}-DbName
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupWorker
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+
+  WebService:
+    Type: AWS::ECS::Service
+    DependsOn: HttpListener
+    Properties:
+      ServiceName: !Sub ${ProjectName}-web
+      Cluster: !Ref Cluster
+      DesiredCount: !Ref DesiredWebCount
+      LaunchType: FARGATE
+      TaskDefinition: !Ref WebTaskDefinition
+      HealthCheckGracePeriodSeconds: 60
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets:
+            - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet1Id
+            - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet2Id
+          SecurityGroups:
+            - Fn::ImportValue: !Sub ${ProjectName}-WebSecurityGroupId
+      LoadBalancers:
+        - ContainerName: web
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 50
+
+  WorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${ProjectName}-worker
+      Cluster: !Ref Cluster
+      DesiredCount: !Ref DesiredWorkerCount
+      LaunchType: FARGATE
+      TaskDefinition: !Ref WorkerTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets:
+            - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet1Id
+            - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet2Id
+          SecurityGroups:
+            - Fn::ImportValue: !Sub ${ProjectName}-WorkerSecurityGroupId
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 50
+
+  WebScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 6
+      MinCapacity: 2
+      ResourceId: !Join
+        - /
+        - - service
+          - !Ref Cluster
+          - !GetAtt WebService.Name
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  WebCpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub ${ProjectName}-web-cpu
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref WebScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 60
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  WorkerScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 8
+      MinCapacity: 1
+      ResourceId: !Join
+        - /
+        - - service
+          - !Ref Cluster
+          - !GetAtt WorkerService.Name
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  WorkerSqsScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub ${ProjectName}-worker-sqs-depth
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref WorkerScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        CustomizedMetricSpecification:
+          MetricName: ApproximateNumberOfMessagesVisible
+          Namespace: AWS/SQS
+          Statistic: Average
+          Dimensions:
+            - Name: QueueName
+              Value:
+                Fn::ImportValue: !Sub ${ProjectName}-OrderQueueName
+        TargetValue: 10
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 30
+
+  AlbHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Condition: HasDns
+    Properties:
+      HealthCheckConfig:
+        Type: HTTP
+        FullyQualifiedDomainName: !GetAtt Alb.DNSName
+        Port: 80
+        ResourcePath: /health
+        RequestInterval: 30
+        FailureThreshold: 3
+      HealthCheckTags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-alb-health
+
+  PrimaryDnsRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      SetIdentifier: primary
+      Failover: PRIMARY
+      HealthCheckId: !Ref AlbHealthCheck
+      AliasTarget:
+        DNSName: !GetAtt Alb.DNSName
+        HostedZoneId: !GetAtt Alb.CanonicalHostedZoneID
+        EvaluateTargetHealth: true
+
+  SecondaryDnsRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      SetIdentifier: secondary
+      Failover: SECONDARY
+      AliasTarget:
+        # S3 website endpoint hosted zone IDs differ by region; override if needed.
+        DNSName: !Sub
+          - ${Bucket}.s3-website-${AWS::Region}.amazonaws.com
+          - Bucket:
+              Fn::ImportValue: !Sub ${ProjectName}-FailoverBucketName
+        HostedZoneId: !FindInMap [S3WebsiteHostedZoneIds, !Ref AWS::Region, ZoneId]
+        EvaluateTargetHealth: false
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+    Export:
+      Name: !Sub ${ProjectName}-ClusterName
+  AlbDnsName:
+    Value: !GetAtt Alb.DNSName
+    Export:
+      Name: !Sub ${ProjectName}-AlbDnsName
+  WebServiceName:
+    Value: !GetAtt WebService.Name
+    Export:
+      Name: !Sub ${ProjectName}-WebServiceName
+  WorkerServiceName:
+    Value: !GetAtt WorkerService.Name
+    Export:
+      Name: !Sub ${ProjectName}-WorkerServiceName
+  TargetGroupArn:
+    Value: !Ref TargetGroup
+    Export:
+      Name: !Sub ${ProjectName}-TargetGroupArn

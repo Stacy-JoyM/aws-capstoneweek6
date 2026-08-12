@@ -1,0 +1,184 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Data layer - RDS Multi-AZ, ElastiCache Redis, SQS, S3 failover page, DB secret
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: resilient-shop
+  DbUsername:
+    Type: String
+    Default: shopadmin
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+  DbName:
+    Type: String
+    Default: shop
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.micro
+  CacheNodeType:
+    Type: String
+    Default: cache.t3.micro
+
+Resources:
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for Multi-AZ RDS
+      SubnetIds:
+        - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet1Id
+        - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet2Id
+
+  DBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${ProjectName}/db
+      Description: RDS credentials for resilient shop
+      SecretString: !Sub |
+        {
+          "username": "${DbUsername}",
+          "password": "${DbPassword}",
+          "dbname": "${DbName}",
+          "engine": "postgres"
+        }
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub ${ProjectName}-postgres
+      DBName: !Ref DbName
+      Engine: postgres
+      EngineVersion: "15"
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: 20
+      StorageType: gp3
+      MultiAZ: true
+      MasterUsername: !Ref DbUsername
+      MasterUserPassword: !Ref DbPassword
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub ${ProjectName}-DataSecurityGroupId
+      BackupRetentionPeriod: 7
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      DeletionProtection: false
+
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Private subnets for ElastiCache
+      SubnetIds:
+        - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet1Id
+        - Fn::ImportValue: !Sub ${ProjectName}-PrivateSubnet2Id
+
+  RedisReplicationGroup:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupId: !Sub ${ProjectName}-redis
+      ReplicationGroupDescription: Redis cache for product catalog
+      Engine: redis
+      CacheNodeType: !Ref CacheNodeType
+      NumCacheClusters: 2
+      AutomaticFailoverEnabled: true
+      MultiAZEnabled: true
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub ${ProjectName}-DataSecurityGroupId
+      AtRestEncryptionEnabled: true
+      TransitEncryptionEnabled: false
+      Port: 6379
+
+  OrderQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-orders
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 86400
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrderDLQ.Arn
+        maxReceiveCount: 5
+
+  OrderDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-orders-dlq
+      MessageRetentionPeriod: 1209600
+
+  FailoverBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${ProjectName}-failover-${AWS::AccountId}
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  FailoverBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FailoverBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicRead
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub ${FailoverBucket.Arn}/*
+
+  # Upload failover HTML after stack create (see README):
+  # aws s3 cp infrastructure/failover/index.html s3://$BUCKET/index.html --content-type text/html
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export:
+      Name: !Sub ${ProjectName}-DbEndpoint
+  DbPort:
+    Value: !GetAtt Database.Endpoint.Port
+    Export:
+      Name: !Sub ${ProjectName}-DbPort
+  DbName:
+    Value: !Ref DbName
+    Export:
+      Name: !Sub ${ProjectName}-DbName
+  DbSecretArn:
+    Value: !Ref DBSecret
+    Export:
+      Name: !Sub ${ProjectName}-DbSecretArn
+  RedisPrimaryEndpoint:
+    Value: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Address
+    Export:
+      Name: !Sub ${ProjectName}-RedisEndpoint
+  OrderQueueUrl:
+    Value: !Ref OrderQueue
+    Export:
+      Name: !Sub ${ProjectName}-OrderQueueUrl
+  OrderQueueArn:
+    Value: !GetAtt OrderQueue.Arn
+    Export:
+      Name: !Sub ${ProjectName}-OrderQueueArn
+  OrderQueueName:
+    Value: !GetAtt OrderQueue.QueueName
+    Export:
+      Name: !Sub ${ProjectName}-OrderQueueName
+  FailoverWebsiteEndpoint:
+    Value: !GetAtt FailoverBucket.WebsiteURL
+    Export:
+      Name: !Sub ${ProjectName}-FailoverWebsiteURL
+  FailoverBucketName:
+    Value: !Ref FailoverBucket
+    Export:
+      Name: !Sub ${ProjectName}-FailoverBucketName
+  RdsInstanceArn:
+    Value: !Sub arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:${ProjectName}-postgres
+    Export:
+      Name: !Sub ${ProjectName}-RdsInstanceArn

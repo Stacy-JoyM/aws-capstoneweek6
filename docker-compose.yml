@@ -1,0 +1,83 @@
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: shop
+      POSTGRES_DB: shop
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop -d shop"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  localstack:
+    image: localstack/localstack:3
+    environment:
+      SERVICES: sqs
+      DEFAULT_REGION: us-east-1
+    ports:
+      - "4566:4566"
+
+  create-queue:
+    image: amazon/aws-cli:2.15.0
+    depends_on:
+      - localstack
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: >
+      /bin/sh -c "
+      sleep 5;
+      aws --endpoint-url=http://localstack:4566 sqs create-queue --queue-name resilient-shop-orders || true
+      "
+
+  web:
+    build: ./app/web
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: local
+      DATABASE_URL: postgresql+psycopg2://shop:shop@db:5432/shop
+      REDIS_URL: redis://redis:6379/0
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT_URL: http://localstack:4566
+      USE_SQS: "true"
+      SQS_QUEUE_URL: http://localstack:4566/000000000000/resilient-shop-orders
+      SEED_DEMO_DATA: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      localstack:
+        condition: service_started
+      create-queue:
+        condition: service_completed_successfully
+
+  worker:
+    build: ./app/worker
+    environment:
+      DATABASE_URL: postgresql+psycopg2://shop:shop@db:5432/shop
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT_URL: http://localstack:4566
+      SQS_QUEUE_URL: http://localstack:4566/000000000000/resilient-shop-orders
+    depends_on:
+      db:
+        condition: service_healthy
+      localstack:
+        condition: service_started
+      web:
+        condition: service_started

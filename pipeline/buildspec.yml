@@ -1,0 +1,36 @@
+version: 0.2
+
+env:
+  variables:
+    IMAGE_TAG: latest
+
+phases:
+  pre_build:
+    commands:
+      - echo Logging in to Amazon ECR...
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+      - WEB_IMAGE_URI=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$WEB_REPO:$IMAGE_TAG
+      - WORKER_IMAGE_URI=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$WORKER_REPO:$IMAGE_TAG
+      - COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+      - echo Building commit $COMMIT_HASH
+  build:
+    commands:
+      - echo Build started on `date`
+      - docker build -t $WEB_REPO:$IMAGE_TAG ./app/web
+      - docker tag $WEB_REPO:$IMAGE_TAG $WEB_IMAGE_URI
+      - docker build -t $WORKER_REPO:$IMAGE_TAG ./app/worker
+      - docker tag $WORKER_REPO:$IMAGE_TAG $WORKER_IMAGE_URI
+  post_build:
+    commands:
+      - echo Pushing images...
+      - docker push $WEB_IMAGE_URI
+      - docker push $WORKER_IMAGE_URI
+      - printf '[{"name":"web","imageUri":"%s"}]' $WEB_IMAGE_URI > imagedefinitions-web.json
+      - printf '[{"name":"worker","imageUri":"%s"}]' $WORKER_IMAGE_URI > imagedefinitions-worker.json
+      - echo Build completed on `date`
+
+artifacts:
+  files:
+    - imagedefinitions-web.json
+    - imagedefinitions-worker.json
+    - pipeline/appspec.yml
