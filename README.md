@@ -1,8 +1,26 @@
-# Resilient E-Commerce Platform (AWS Capstone)
+# Resilient E-Commerce Platform — Final Project Report
 
-Mission-critical demo storefront migrated to a **containerized, Multi-AZ architecture** on **Amazon ECS (Fargate)** with **SQS-decoupled workers**, **ElastiCache**, **RDS Multi-AZ**, **AWS Backup**, **Route 53 failover**, and a **serverless CI/CD** pipeline (CodePipeline + CodeBuild + ECR).
 
-This repository is the submission artifact for the *Resilient Container Platform & CI/CD* capstone (AWS DevOps Engineer Professional alignment: Domain 1 SDLC Automation + Domain 3 Resilient Cloud Solutions).
+This is a containerized Multi-AZ storefront on **Amazon ECS (Fargate)** with an **ALB**, **RDS PostgreSQL Multi-AZ**, **ElastiCache Redis**, **SQS-decoupled workers**, **AWS Backup**, **Route 53 failover** to an S3 error page, and a **serverless CI/CD** pipeline (CodePipeline → CodeBuild → ECR → ECS rolling update).
+
+
+
+## Live endpoints (verify here)
+
+| What | URL |
+|------|-----|
+| Storefront | http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com |
+| Health (ALB + Route 53 target) | http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/health |
+| Catalog (RDS, then ElastiCache) | http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/products |
+| OpenAPI / place an order | http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/docs |
+| S3 failover error page | http://resilient-shop-failover-654129064706.s3-website-us-east-1.amazonaws.com |
+
+**How to confirm the platform without AWS console access**
+
+1. Open `/health` — expect `{"status":"ok","service":"web","environment":"production"}`.
+2. Open `/products` twice: first response `"source":"database"`, second `"source":"cache"` (ElastiCache).
+3. In `/docs`, `POST /orders` with `{"product_id":1,"quantity":1}` — status starts `PENDING`.
+4. `GET /orders/{id}` until status is `PROCESSED` (SQS worker).
 
 ---
 
@@ -21,6 +39,7 @@ flowchart TB
   end
 
   subgraph Compute["ECS Fargate Cluster - 2 AZs"]
+    NAT[NAT Gateways in both AZs]
     WEB[Web Service<br/>FastAPI + Redis cache]
     WRK[Worker Service<br/>SQS consumer]
   end
@@ -63,242 +82,156 @@ flowchart TB
   ECR -->|rolling update| WRK
 ```
 
-**High availability:** ALB + ECS tasks + RDS + Redis span **two Availability Zones**.  
-**Scale-out:** Web scales on CPU; workers scale on **SQS `ApproximateNumberOfMessagesVisible`**.  
-**DR:** Automated RDS backups + Route 53 health-checked failover to an S3 error page.
+- **HA:** ALB, ECS tasks, RDS, Redis, and NAT span **two Availability Zones** (`us-east-1a`, `us-east-1b`).
+- **Scale:** Web target-tracking on CPU (60%) and ALB request count; workers on SQS `ApproximateNumberOfMessagesVisible` (target 10, max 8 tasks).
+- **DR:** Daily RDS snapshots via AWS Backup; Route 53 health check on `/health`; SECONDARY failover to S3.
+- **Observability:** CloudWatch dashboard `resilient-shop-ops` (queue depth, worker Desired/Running, web CPU, ALB requests). Container Insights enabled on the ECS cluster.
 
 ---
 
-## Repository Layout
+## What was deployed (process)
 
-| Path | Purpose |
-|------|---------|
-| `app/web/` | FastAPI storefront (catalog cache, order API) + Dockerfile |
-| `app/worker/` | SQS order processor + Dockerfile |
-| `infrastructure/` | CloudFormation YAML (network, data, compute, backup, cicd) |
-| `pipeline/` | `buildspec.yml` (ECR build/push) + `appspec.yml` (optional CodeDeploy) |
-| `docker-compose.yml` | Local Postgres, Redis, LocalStack SQS, web, worker |
-| `README.md` | Report + evidence (this file) |
+All resources were created with CloudFormation in this order. Templates are in `infrastructure/`.
 
----
+| Stack | Template | What it created |
+|-------|----------|-----------------|
+| `resilient-shop-network` | `infrastructure/network.yml` | VPC, 2 public + 2 private subnets, NAT in **both** AZs, security groups |
+| `resilient-shop-data` | `infrastructure/data.yml` | RDS Multi-AZ PostgreSQL, ElastiCache Redis (2 nodes, failover), SQS + DLQ, S3 failover bucket |
+| `resilient-shop-compute` | `infrastructure/compute.yml` | ECS Fargate cluster, ALB (2 AZs), web + worker services, auto scaling, Route 53 failover + health check, CloudWatch dashboard |
+| `resilient-shop-backup` | `infrastructure/backup.yml` | Backup vault, daily plan `resilient-shop-daily`, RDS selection |
+| `resilient-shop-cicd` | `infrastructure/cicd.yml` | CodeBuild + CodePipeline (GitHub → ECR → ECS) |
 
-## Application Behavior (enough to prove the platform)
-
-- `GET /health` — ALB / Route 53 health target  
-- `GET /products` — reads RDS; caches in **ElastiCache Redis** (`source: cache` vs `database`)  
-- `POST /orders` — writes `PENDING` order to RDS and **enqueues SQS**  
-- Worker polls SQS and marks orders **`PROCESSED`**
+Bootstrap: ECR repositories `resilient-shop-web` and `resilient-shop-worker`; first images built and pushed, then ECS launched from those URIs. The failover HTML (`infrastructure/failover/index.html`) was uploaded to the S3 website bucket.
 
 ---
 
-## Local Development
+## Step 1 — High availability and performance
 
-```bash
-cp .env.example .env
-docker compose up --build
-```
+**ALB across two AZs.** Internet-facing ALB `resilient-shop-alb` is in `us-east-1a` and `us-east-1b`. It forwards HTTP/80 to Fargate tasks on port 8000. Health check path: `/health`.
 
-- Storefront: http://localhost:8000  
-- Docs: http://localhost:8000/docs  
+**RDS Multi-AZ.** Instance `resilient-shop-postgres` (PostgreSQL 15, `db.t3.micro`, encrypted, `MultiAZ: true`) sits in private subnets. Web and worker tasks connect over the data security group (port 5432).
 
-Create an order via Swagger, then `GET /orders/{id}` until status is `PROCESSED`.
+**ElastiCache Redis.** Replication group `resilient-shop-redis`: 2 cache nodes, Multi-AZ and automatic failover enabled. `GET /products` in `app/web/app.py` reads Redis first (`source: cache`) and falls back to RDS (`source: database`), then `SETEX` with TTL.
 
 ---
 
-## CloudFormation Deploy Order
+## Step 2 — Scalability and asynchronous decoupling
 
-Use the same `ProjectName` (default `resilient-shop`) and region for every stack. Export names depend on it.
+**SQS.** Queue `resilient-shop-orders` buffers order work; DLQ `resilient-shop-orders-dlq` after 5 receives. `POST /orders` writes `PENDING` to RDS and `SendMessage` to SQS.
 
-### 1) Network (Multi-AZ VPC)
+**Two Fargate services (same cluster `resilient-shop-cluster`):**
 
-```bash
-aws cloudformation deploy \
-  --stack-name resilient-shop-network \
-  --template-file infrastructure/network.yml \
-  --parameter-overrides ProjectName=resilient-shop
-```
+| Service | Role | Scaling |
+|---------|------|---------|
+| `resilient-shop-web` | FastAPI storefront behind the ALB | Target tracking: average CPU 60% **and** ALB request count per target |
+| `resilient-shop-worker` | Long-poll SQS consumer (`app/worker/worker.py`) | Target tracking: SQS `ApproximateNumberOfMessagesVisible` = 10 |
 
-### 2) Data (RDS Multi-AZ, Redis, SQS, failover bucket)
-
-```bash
-aws cloudformation deploy \
-  --stack-name resilient-shop-data \
-  --template-file infrastructure/data.yml \
-  --parameter-overrides \
-    ProjectName=resilient-shop \
-    DbUsername=shopadmin \
-    DbPassword='REPLACE_WITH_STRONG_PASSWORD'
-```
-
-Upload the failover page:
-
-```bash
-BUCKET=$(aws cloudformation describe-stacks --stack-name resilient-shop-data \
-  --query "Stacks[0].Outputs[?OutputKey=='FailoverBucketName'].OutputValue" --output text)
-aws s3 cp infrastructure/failover/index.html s3://$BUCKET/index.html --content-type text/html
-```
-
-### 3) CI/CD foundations (ECR + pipeline) — after compute exists for deploy stage
-
-Create ECR repos first by deploying `cicd.yml` **or** create repositories manually, then push bootstrap images:
-
-```bash
-ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-REGION=$(aws configure get region)
-aws ecr create-repository --repository-name resilient-shop-web || true
-aws ecr create-repository --repository-name resilient-shop-worker || true
-aws ecr get-login-password | docker login --username AWS --password-stdin $ACCOUNT.dkr.ecr.$REGION.amazonaws.com
-
-docker build -t resilient-shop-web ./app/web
-docker tag resilient-shop-web:latest $ACCOUNT.dkr.ecr.$REGION.amazonaws.com/resilient-shop-web:latest
-docker push $ACCOUNT.dkr.ecr.$REGION.amazonaws.com/resilient-shop-web:latest
-
-docker build -t resilient-shop-worker ./app/worker
-docker tag resilient-shop-worker:latest $ACCOUNT.dkr.ecr.$REGION.amazonaws.com/resilient-shop-worker:latest
-docker push $ACCOUNT.dkr.ecr.$REGION.amazonaws.com/resilient-shop-worker:latest
-```
-
-### 4) Compute (ECS Fargate, ALB, scaling, optional Route 53)
-
-```bash
-aws cloudformation deploy \
-  --stack-name resilient-shop-compute \
-  --template-file infrastructure/compute.yml \
-  --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides \
-    ProjectName=resilient-shop \
-    DbUsername=shopadmin \
-    DbPassword='REPLACE_WITH_STRONG_PASSWORD' \
-    WebImageUri=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/resilient-shop-web:latest \
-    WorkerImageUri=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/resilient-shop-worker:latest
-    # HostedZoneId=ZXXXXXXXX DomainName=shop.example.com
-```
-
-### 5) Backup
-
-```bash
-aws cloudformation deploy \
-  --stack-name resilient-shop-backup \
-  --template-file infrastructure/backup.yml \
-  --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides ProjectName=resilient-shop
-```
-
-### 6) Full CI/CD (GitHub → CodePipeline → CodeBuild → ECS)
-
-1. In AWS Console create a **CodeStar Connection** to GitHub and note the ARN.  
-2. Push this repo to a **public GitHub** repository.  
-3. Deploy:
-
-```bash
-aws cloudformation deploy \
-  --stack-name resilient-shop-cicd \
-  --template-file infrastructure/cicd.yml \
-  --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides \
-    ProjectName=resilient-shop \
-    GitHubOwner=YOUR_GITHUB_USER \
-    GitHubRepo=e-commerce \
-    GitHubBranch=main \
-    CodeStarConnectionArn=arn:aws:codestar-connections:REGION:ACCOUNT:connection/ID
-```
-
-4. Complete the pending GitHub connection in the Console if prompted.  
-5. Merge a commit → pipeline builds both images → ECS rolling update.
-
-> Note: Deploy `cicd.yml` **after** the compute stack so ECS cluster/service exports exist.
+**Validation:** 120 live `POST /orders` calls raised visible messages to **~106**. Worker desired/running count scaled **1 → 8** (policy maximum). Queue then drained to 0. See screenshots below.
 
 ---
 
-## Scaling Proof (how to generate evidence)
+## Step 3 — Automated disaster recovery
 
-1. Flood the queue (from a bastion, CloudShell with VPC access, or temporarily public test):
+**AWS Backup (IaC).** Plan `resilient-shop-daily`, rule `DailyRdsSnapshots`, schedule `cron(0 3 * * ? *)` (03:00 UTC daily), vault `resilient-shop-vault`, 7-day retention. Resource assignment `resilient-shop-rds` targets the Multi-AZ instance via `resilient-shop-backup-role`.
 
-```bash
-QUEUE_URL=$(aws cloudformation describe-stacks --stack-name resilient-shop-data \
-  --query "Stacks[0].Outputs[?OutputKey=='OrderQueueUrl'].OutputValue" --output text)
+**Route 53 failover.** Hosted zone `shop.resilient-capstone.net`:
 
-for i in $(seq 1 200); do
-  aws sqs send-message --queue-url "$QUEUE_URL" \
-    --message-body "{\"order_id\":1,\"product_id\":1,\"quantity\":1}"
-done
-```
+| Record | Policy | Target |
+|--------|--------|--------|
+| PRIMARY | Failover + health check `resilient-shop-alb-health` | ALB `resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com` |
+| SECONDARY | Failover | S3 website `resilient-shop-failover-654129064706.s3-website-us-east-1.amazonaws.com` |
 
-2. CloudWatch → ECS → service `resilient-shop-worker` → **DesiredTaskCount** / RunningTaskCount  
-3. Also graph **SQS ApproximateNumberOfMessagesVisible**  
-4. Screenshot both for the README evidence section below.
+Health check: HTTP port 80, path `/health`, 30s interval, failure threshold 3.
 
-Web scaling: generate ALB traffic (hey/ab/curl loop) and capture CPU + desired count.
+**Simulated failure runbook**
 
----
+1. Confirm PRIMARY aliases the ALB and SECONDARY aliases S3 (screenshot: `hostedzones.png`).
+2. Set ECS web `desiredCount` to `0` (or block ALB:80 from the health checker).
+3. Wait until the health check is Unhealthy (~90 seconds).
+4. Failover traffic is the S3 page (open the failover URL above).
+5. Restore `desiredCount` to `2`; PRIMARY takes traffic when the check is Healthy again.
 
-## DR Runbook & Failover
-
-### AWS Backup
-- Vault: `resilient-shop-vault`  
-- Plan: daily `cron(0 3 * * ? *)` snapshots of the Multi-AZ RDS instance  
-- Retention: 7 days (parameterized)
-
-**Validate:** AWS Backup console → Backup plans → recovery points present (or start an on-demand backup).
-
-### Route 53 failover (simulated outage)
-1. Confirm primary record aliases to the ALB; secondary aliases to the S3 website endpoint.  
-2. Health check targets `http://<alb-dns>/health`.  
-3. **Simulate failure:** change the ALB listener to return fixed 503, security-group block port 80 from the health checker, or stop the web service (`desiredCount=0`).  
-4. Wait for health check failure threshold.  
-5. Resolve the domain — traffic should serve the **S3 failover page**.  
-6. Restore the service; health check recovers; primary takes traffic again.
-
-### RDS Multi-AZ failover (optional evidence)
-- RDS → Modify/Actions → **Reboot with failover**  
-- Confirm brief interruption then automatic recovery to the standby AZ.
+Optional: RDS → **Reboot with failover** to fail the writer to the standby AZ.
 
 ---
 
-## Evidence Checklist (paste screenshots here before submission)
+## Step 4 — Serverless CI/CD
 
-### CI/CD Proof
-> ![CodePipeline Succeeded](docs/evidence/codepipeline-success.png)  
-> *Replace with your screenshot of a green CodePipeline execution.*
+Pipeline **`resilient-shop-pipeline`** (CodeStar connection to this GitHub repo, branch `main`):
 
-### Scaling Proof
-> ![Worker scale-out](docs/evidence/worker-sqs-scaling.png)  
-> *CloudWatch: SQS depth + ECS worker desired/running count.*
+1. **Source** — `GitHubSource` pulls `Stacy-JoyM/aws-capstoneweek6`.
+2. **Build** — CodeBuild (`pipeline/buildspec.yml`, privileged) builds **both** Docker images (`app/web`, `app/worker`) and pushes them to ECR.
+3. **Deploy** — ECS rolling updates in parallel: `DeployWeb` and `DeployWorker`.
 
-### DR / Failover Proof
-> ![Backup plan](docs/evidence/aws-backup-plan.png)  
-> ![Route 53 failover](docs/evidence/route53-failover.png)  
-> *Backup plan + failover test notes/screenshots.*
-
-Create the folder `docs/evidence/` and drop PNG files named as above.
+A merge (or pipeline release) on `main` repeats this automatically. First execution **Succeeded** (screenshot below).
 
 ---
 
-## Rubric Mapping
+## Evidence of completion
 
-| Criteria | How this project addresses it |
-|----------|-------------------------------|
-| HA & resilient infra (40) | Multi-AZ VPC, ALB, ECS Fargate web/worker, RDS Multi-AZ, ElastiCache Redis Multi-AZ, SQS + DLQ |
-| Scalability & CI/CD (35) | Target tracking on CPU (web) and SQS depth (worker); CodePipeline + CodeBuild → ECR → ECS update |
-| Observability, DR, docs (25) | Container Insights / CloudWatch metrics; AWS Backup; Route 53 failover + S3 error page; this README |
+### CI/CD proof
+
+`resilient-shop-pipeline`: Source → BuildAndPush → DeployWeb + DeployWorker, all succeeded.
+
+![CodePipeline Succeeded](docs/evidence/codepipeline-success.png)
+
+### Scaling proof
+
+120 orders via the live ALB. SQS depth spiked to **106**; worker tasks scaled **1 → 8**. The same burst appears as an ALB `RequestCount` spike (~124).
+
+![SQS queue depth and ECS worker scale-out 1 to 8](docs/evidence/sqsqueue-ecsworkerimg.png)
+
+![Web CPU and ALB request count during the same burst](docs/evidence/wecpu-albrequestimg.png)
+
+### DR / failover proof
+
+Daily Backup plan, rule, vault, and RDS assignment:
+
+![Backup plan schedule](docs/evidence/backup1.png)
+
+![Backup rule DailyRdsSnapshots and vault](docs/evidence/backup3.png)
+
+![RDS resource assignment](docs/evidence/backup4.png)
+
+Route 53 PRIMARY (ALB) and SECONDARY (S3 error page):
+
+![Route 53 PRIMARY ALB and SECONDARY S3 failover records](docs/evidence/hostedzones.png)
 
 ---
 
-## Cost & Cleanup Notes
+## Application and repository map
 
-Resources (NAT Gateway, ALB, RDS Multi-AZ, Redis Multi-AZ, Fargate) incur cost quickly. When finished:
+| Path | Role |
+|------|------|
+| `app/web/` | FastAPI catalog + orders, Redis cache, SQS publish, `Dockerfile` |
+| `app/worker/` | SQS poller that marks orders `PROCESSED`, `Dockerfile` |
+| `infrastructure/` | CloudFormation: network, data, compute, backup, CI/CD, failover HTML |
+| `pipeline/buildspec.yml` | CodeBuild: docker build/push + `imagedefinitions-*.json` for ECS |
+| `docs/evidence/` | Screenshots embedded above |
 
-```bash
-aws cloudformation delete-stack --stack-name resilient-shop-cicd
-aws cloudformation delete-stack --stack-name resilient-shop-backup
-aws cloudformation delete-stack --stack-name resilient-shop-compute
-aws cloudformation delete-stack --stack-name resilient-shop-data
-aws cloudformation delete-stack --stack-name resilient-shop-network
-# Also delete ECR images and empty S3 buckets if retain policies apply
-```
+**API**
+
+- `GET /health` — ALB / Route 53 health  
+- `GET /products` — RDS + Redis (`source` field)  
+- `POST /orders` — persist `PENDING`, enqueue SQS  
+- `GET /orders/{id}` — worker sets `PROCESSED`
 
 ---
 
-## License / Course Use
+## Rubric mapping
 
-Built as an educational AWS DevOps capstone demonstration. Not a production payment-ready commerce platform.
+| Criteria | How this deployment addresses it |
+|----------|----------------------------------|
+| HA & resilient infra (40) | Multi-AZ VPC + dual NAT, ALB 2 AZs, ECS Fargate web/worker, RDS Multi-AZ, Redis Multi-AZ, SQS + DLQ |
+| Scalability & CI/CD (35) | CPU + ALB target tracking (web); SQS depth target tracking (worker, proven 1→8); CodePipeline + CodeBuild → ECR → ECS update |
+| Observability, DR, docs (25) | CloudWatch `resilient-shop-ops` + Container Insights; AWS Backup daily RDS snapshots; Route 53 failover + S3 error page; this report |
+
+---
+
+## Stack names (for console review)
+
+`resilient-shop-network` · `resilient-shop-data` · `resilient-shop-compute` · `resilient-shop-backup` · `resilient-shop-cicd`
+
+ECS cluster: `resilient-shop-cluster`  
+Pipeline: `resilient-shop-pipeline`  
+Dashboard: `resilient-shop-ops`

@@ -27,11 +27,11 @@ Parameters:
   HostedZoneId:
     Type: String
     Default: ""
-    Description: Optional Route 53 hosted zone ID for DNS failover
+    Description: Existing Route 53 hosted zone ID. Leave blank to create a public zone for DomainName.
   DomainName:
     Type: String
-    Default: ""
-    Description: Optional FQDN e.g. shop.example.com
+    Default: shop.resilient-capstone.net
+    Description: FQDN used for Route 53 failover records (no registrar required for evidence)
 
 Mappings:
   # Common S3 website endpoint Route 53 hosted zone IDs
@@ -50,9 +50,8 @@ Mappings:
       ZoneId: Z2NPM5CZ9ANG6
 
 Conditions:
-  HasDns: !And
-    - !Not [!Equals [!Ref HostedZoneId, ""]]
-    - !Not [!Equals [!Ref DomainName, ""]]
+  UseExistingZone: !Not [!Equals [!Ref HostedZoneId, ""]]
+  CreateZone: !Equals [!Ref HostedZoneId, ""]
 
 Resources:
   Cluster:
@@ -220,6 +219,8 @@ Resources:
                     Fn::ImportValue: !Sub ${ProjectName}-DbEndpoint
                   DbName:
                     Fn::ImportValue: !Sub ${ProjectName}-DbName
+            - Name: SEED_DEMO_DATA
+              Value: "true"
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -254,6 +255,8 @@ Resources:
                     Fn::ImportValue: !Sub ${ProjectName}-DbEndpoint
                   DbName:
                     Fn::ImportValue: !Sub ${ProjectName}-DbName
+            - Name: PROCESSING_DELAY_SECONDS
+              Value: "8"
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -333,6 +336,23 @@ Resources:
         ScaleInCooldown: 60
         ScaleOutCooldown: 60
 
+  WebAlbScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub ${ProjectName}-web-alb-requests
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref WebScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub
+            - ${AlbFullName}/${TgFullName}
+            - AlbFullName: !GetAtt Alb.LoadBalancerFullName
+              TgFullName: !GetAtt TargetGroup.TargetGroupFullName
+        TargetValue: 50
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
   WorkerScalableTarget:
     Type: AWS::ApplicationAutoScaling::ScalableTarget
     Properties:
@@ -365,9 +385,16 @@ Resources:
         ScaleInCooldown: 60
         ScaleOutCooldown: 30
 
+  DnsHostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: CreateZone
+    Properties:
+      Name: !Ref DomainName
+      HostedZoneConfig:
+        Comment: Capstone Route 53 failover zone (delegate NS only if you own the domain)
+
   AlbHealthCheck:
     Type: AWS::Route53::HealthCheck
-    Condition: HasDns
     Properties:
       HealthCheckConfig:
         Type: HTTP
@@ -382,9 +409,8 @@ Resources:
 
   PrimaryDnsRecord:
     Type: AWS::Route53::RecordSet
-    Condition: HasDns
     Properties:
-      HostedZoneId: !Ref HostedZoneId
+      HostedZoneId: !If [UseExistingZone, !Ref HostedZoneId, !Ref DnsHostedZone]
       Name: !Ref DomainName
       Type: A
       SetIdentifier: primary
@@ -397,21 +423,89 @@ Resources:
 
   SecondaryDnsRecord:
     Type: AWS::Route53::RecordSet
-    Condition: HasDns
     Properties:
-      HostedZoneId: !Ref HostedZoneId
+      HostedZoneId: !If [UseExistingZone, !Ref HostedZoneId, !Ref DnsHostedZone]
       Name: !Ref DomainName
       Type: A
       SetIdentifier: secondary
       Failover: SECONDARY
       AliasTarget:
-        # S3 website endpoint hosted zone IDs differ by region; override if needed.
         DNSName: !Sub
           - ${Bucket}.s3-website-${AWS::Region}.amazonaws.com
           - Bucket:
               Fn::ImportValue: !Sub ${ProjectName}-FailoverBucketName
         HostedZoneId: !FindInMap [S3WebsiteHostedZoneIds, !Ref AWS::Region, ZoneId]
         EvaluateTargetHealth: false
+
+  ObservabilityDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub ${ProjectName}-ops
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {
+                "type": "metric",
+                "x": 0, "y": 0, "width": 12, "height": 6,
+                "properties": {
+                  "title": "SQS queue depth (worker scale trigger)",
+                  "region": "${AWS::Region}",
+                  "metrics": [
+                    [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${QueueName}" ]
+                  ],
+                  "stat": "Average",
+                  "period": 60
+                }
+              },
+              {
+                "type": "metric",
+                "x": 12, "y": 0, "width": 12, "height": 6,
+                "properties": {
+                  "title": "ECS worker desired vs running",
+                  "region": "${AWS::Region}",
+                  "metrics": [
+                    [ "ECS/ContainerInsights", "DesiredTaskCount", "ClusterName", "${ClusterName}", "ServiceName", "${WorkerName}" ],
+                    [ ".", "RunningTaskCount", ".", ".", ".", "." ]
+                  ],
+                  "stat": "Average",
+                  "period": 60
+                }
+              },
+              {
+                "type": "metric",
+                "x": 0, "y": 6, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Web CPU (target tracking 60%)",
+                  "region": "${AWS::Region}",
+                  "metrics": [
+                    [ "AWS/ECS", "CPUUtilization", "ClusterName", "${ClusterName}", "ServiceName", "${WebName}" ]
+                  ],
+                  "stat": "Average",
+                  "period": 60
+                }
+              },
+              {
+                "type": "metric",
+                "x": 12, "y": 6, "width": 12, "height": 6,
+                "properties": {
+                  "title": "ALB request count",
+                  "region": "${AWS::Region}",
+                  "metrics": [
+                    [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}" ]
+                  ],
+                  "stat": "Sum",
+                  "period": 60
+                }
+              }
+            ]
+          }
+        - QueueName:
+            Fn::ImportValue: !Sub ${ProjectName}-OrderQueueName
+          ClusterName: !Ref Cluster
+          WorkerName: !GetAtt WorkerService.Name
+          WebName: !GetAtt WebService.Name
+          AlbFullName: !GetAtt Alb.LoadBalancerFullName
 
 Outputs:
   ClusterName:
@@ -434,3 +528,13 @@ Outputs:
     Value: !Ref TargetGroup
     Export:
       Name: !Sub ${ProjectName}-TargetGroupArn
+  DnsHostedZoneId:
+    Value: !If [UseExistingZone, !Ref HostedZoneId, !Ref DnsHostedZone]
+    Export:
+      Name: !Sub ${ProjectName}-HostedZoneId
+  FailoverDomainName:
+    Value: !Ref DomainName
+  HealthCheckId:
+    Value: !Ref AlbHealthCheck
+  DashboardName:
+    Value: !Ref ObservabilityDashboard

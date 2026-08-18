@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Serverless CI/CD - ECR, CodeBuild, CodePipeline (GitHub via CodeStar Connection)
+Description: Serverless CI/CD - CodeBuild, CodePipeline (GitHub via CodeStar Connection). Uses existing ECR repos.
 
 Parameters:
   ProjectName:
@@ -21,57 +21,17 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional existing S3 bucket for pipeline artifacts; leave blank to create one
+  WebRepoName:
+    Type: String
+    Default: resilient-shop-web
+  WorkerRepoName:
+    Type: String
+    Default: resilient-shop-worker
 
 Conditions:
   CreateArtifactBucket: !Equals [!Ref ArtifactBucketName, ""]
 
 Resources:
-  WebRepository:
-    Type: AWS::ECR::Repository
-    Properties:
-      RepositoryName: !Sub ${ProjectName}-web
-      ImageScanningConfiguration:
-        ScanOnPush: true
-      LifecyclePolicy:
-        LifecyclePolicyText: |
-          {
-            "rules": [
-              {
-                "rulePriority": 1,
-                "description": "Keep last 10 images",
-                "selection": {
-                  "tagStatus": "any",
-                  "countType": "imageCountMoreThan",
-                  "countNumber": 10
-                },
-                "action": { "type": "expire" }
-              }
-            ]
-          }
-
-  WorkerRepository:
-    Type: AWS::ECR::Repository
-    Properties:
-      RepositoryName: !Sub ${ProjectName}-worker
-      ImageScanningConfiguration:
-        ScanOnPush: true
-      LifecyclePolicy:
-        LifecyclePolicyText: |
-          {
-            "rules": [
-              {
-                "rulePriority": 1,
-                "description": "Keep last 10 images",
-                "selection": {
-                  "tagStatus": "any",
-                  "countType": "imageCountMoreThan",
-                  "countNumber": 10
-                },
-                "action": { "type": "expire" }
-              }
-            ]
-          }
-
   ArtifactBucket:
     Type: AWS::S3::Bucket
     Condition: CreateArtifactBucket
@@ -125,8 +85,8 @@ Resources:
                   - ecr:UploadLayerPart
                   - ecr:BatchGetImage
                 Resource:
-                  - !GetAtt WebRepository.Arn
-                  - !GetAtt WorkerRepository.Arn
+                  - !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${WebRepoName}
+                  - !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${WorkerRepoName}
               - Effect: Allow
                 Action:
                   - s3:GetObject
@@ -215,9 +175,9 @@ Resources:
           - Name: AWS_ACCOUNT_ID
             Value: !Ref AWS::AccountId
           - Name: WEB_REPO
-            Value: !Ref WebRepository
+            Value: !Ref WebRepoName
           - Name: WORKER_REPO
-            Value: !Ref WorkerRepository
+            Value: !Ref WorkerRepoName
           - Name: IMAGE_TAG
             Value: latest
       Source:
@@ -300,11 +260,11 @@ Resources:
 
 Outputs:
   WebRepositoryUri:
-    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${WebRepository}
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${WebRepoName}
     Export:
       Name: !Sub ${ProjectName}-WebRepositoryUri
   WorkerRepositoryUri:
-    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${WorkerRepository}
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${WorkerRepoName}
     Export:
       Name: !Sub ${ProjectName}-WorkerRepositoryUri
   PipelineName:
