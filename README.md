@@ -1,4 +1,4 @@
-# Resilient E-Commerce Platform — Final Project Report
+# Resilient E-Commerce Platform 
 
 
 This is a containerized Multi-AZ storefront on **Amazon ECS (Fargate)** with an **ALB**, **RDS PostgreSQL Multi-AZ**, **ElastiCache Redis**, **SQS-decoupled workers**, **AWS Backup**, **Route 53 failover** to an S3 error page, and a **serverless CI/CD** pipeline (CodePipeline → CodeBuild → ECR → ECS rolling update).
@@ -15,12 +15,12 @@ This is a containerized Multi-AZ storefront on **Amazon ECS (Fargate)** with an 
 | OpenAPI / place an order | http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/docs |
 | S3 failover error page | http://resilient-shop-failover-654129064706.s3-website-us-east-1.amazonaws.com |
 
-**How to confirm the platform without AWS console access**
+**Verify in the browser (full URLs)**
 
-1. Open `/health` — expect `{"status":"ok","service":"web","environment":"production"}`.
-2. Open `/products` twice: first response `"source":"database"`, second `"source":"cache"` (ElastiCache).
-3. In `/docs`, `POST /orders` with `{"product_id":1,"quantity":1}` — status starts `PENDING`.
-4. `GET /orders/{id}` until status is `PROCESSED` (SQS worker).
+1. http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/health — expect `{"status":"ok","service":"web","environment":"production"}`.
+2. http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/products — open twice: first `"source":"database"`, second `"source":"cache"`.
+3. http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/docs — `POST /orders` with `{"product_id":1,"quantity":1}` → status `PENDING`.
+4. http://resilient-shop-alb-794849422.us-east-1.elb.amazonaws.com/orders/1 — refresh until status is `PROCESSED` (replace `1` with the id returned in step 3).
 
 ---
 
@@ -218,20 +218,3 @@ Route 53 PRIMARY (ALB) and SECONDARY (S3 error page):
 
 ---
 
-## Rubric mapping
-
-| Criteria | How this deployment addresses it |
-|----------|----------------------------------|
-| HA & resilient infra (40) | Multi-AZ VPC + dual NAT, ALB 2 AZs, ECS Fargate web/worker, RDS Multi-AZ, Redis Multi-AZ, SQS + DLQ |
-| Scalability & CI/CD (35) | CPU + ALB target tracking (web); SQS depth target tracking (worker, proven 1→8); CodePipeline + CodeBuild → ECR → ECS update |
-| Observability, DR, docs (25) | CloudWatch `resilient-shop-ops` + Container Insights; AWS Backup daily RDS snapshots; Route 53 failover + S3 error page; this report |
-
----
-
-## Stack names (for console review)
-
-`resilient-shop-network` · `resilient-shop-data` · `resilient-shop-compute` · `resilient-shop-backup` · `resilient-shop-cicd`
-
-ECS cluster: `resilient-shop-cluster`  
-Pipeline: `resilient-shop-pipeline`  
-Dashboard: `resilient-shop-ops`
